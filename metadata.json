@@ -1,0 +1,6 @@
+{
+  "name": "YTTA",
+  "description": "Fast and smooth web proxy to browse, unblock websites, view headers, and inspect web content via URL.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

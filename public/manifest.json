@@ -1,0 +1,19 @@
+{
+  "id": "/",
+  "name": "YTTA Web Proxy & VPN Browser",
+  "short_name": "YTTA Proxy",
+  "description": "Fast and smooth web proxy to browse, unblock websites, and inspect web content via URL.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#020617",
+  "theme_color": "#020617",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "192x192 512x512",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}

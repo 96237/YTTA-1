@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="100%" height="100%">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#020617"/>
+      <stop offset="100%" stop-color="#0f172a"/>
+    </linearGradient>
+    <linearGradient id="emeraldGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#34d399"/>
+      <stop offset="50%" stop-color="#10b981"/>
+      <stop offset="100%" stop-color="#059669"/>
+    </linearGradient>
+    <linearGradient id="shieldGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#10b981" stop-opacity="0.25"/>
+      <stop offset="100%" stop-color="#059669" stop-opacity="0.05"/>
+    </linearGradient>
+    <filter id="glow" x="-20%" y="-20%" width="140%" height="140%">
+      <feGaussianBlur stdDeviation="12" result="blur" />
+      <feComposite in="SourceGraphic" in2="blur" operator="over" />
+    </filter>
+  </defs>
+
+  <!-- Background -->
+  <rect width="512" height="512" rx="110" fill="url(#bgGrad)"/>
+  <rect width="504" height="504" x="4" y="4" rx="106" fill="none" stroke="#10b981" stroke-width="2" stroke-opacity="0.3"/>
+
+  <!-- Shield Shape -->
+  <path d="M 256 90 L 380 144 C 380 270 326 368 256 414 C 186 368 132 270 132 144 Z" fill="url(#shieldGrad)" stroke="url(#emeraldGrad)" stroke-width="12" stroke-linejoin="round" filter="url(#glow)"/>
+
+  <!-- Globe Lines inside Shield -->
+  <circle cx="256" cy="240" r="76" fill="none" stroke="#34d399" stroke-width="8" stroke-dasharray="8 6" stroke-opacity="0.7"/>
+  <ellipse cx="256" cy="240" rx="36" ry="76" fill="none" stroke="#10b981" stroke-width="7" stroke-opacity="0.8"/>
+  <line x1="180" y1="240" x2="332" y2="240" stroke="#34d399" stroke-width="7" stroke-opacity="0.8"/>
+
+  <!-- Center Lightning / Fast Connection Node -->
+  <circle cx="256" cy="240" r="14" fill="#34d399"/>
+  <circle cx="256" cy="240" r="24" fill="none" stroke="#34d399" stroke-width="3" stroke-opacity="0.5"/>
+</svg>
