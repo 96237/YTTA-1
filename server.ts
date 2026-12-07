@@ -13,10 +13,10 @@ const __dirname = path.dirname(__filename);
 const app = express();
 const PORT = 3000;
 
+app.use('/api/proxy', express.raw({ type: '*/*', limit: '15mb' }));
 app.use(express.json({ limit: '5mb' }));
 app.use(express.urlencoded({ extended: true, limit: '5mb' }));
 app.use(express.text({ type: 'text/plain', limit: '5mb' }));
-app.use('/api/proxy', express.raw({ type: '*/*', limit: '15mb' }));
 
 // Only purge bloated leftover non-auth cookies if the Cookie header grows large, preserving AI Studio/security cookies
 app.use((req, res, next) => {
@@ -705,6 +705,12 @@ function createInjectedScript(
           }
           var proxied = proxyUrl(resource);
           callPromise = originalFetch.call(this, proxied, init);
+        } else if (typeof URL !== 'undefined' && resource instanceof URL) {
+          var hrefStr = resource.href;
+          if (hrefStr.startsWith('blob:') || hrefStr.startsWith('data:')) {
+            return originalFetch.call(this, resource, init);
+          }
+          callPromise = originalFetch.call(this, proxyUrl(hrefStr), init);
         } else if (resource && resource.url) {
           var resUrl = (resource.url + '').trim();
           if (resUrl.startsWith('blob:') || resUrl.startsWith('data:')) {
@@ -713,8 +719,16 @@ function createInjectedScript(
           var reqInit = init ? Object.assign({}, init) : {};
           if (!reqInit.method && resource.method) reqInit.method = resource.method;
           if (!reqInit.headers && resource.headers) reqInit.headers = resource.headers;
+          if (!reqInit.credentials && resource.credentials) reqInit.credentials = resource.credentials;
           if (reqInit.integrity) delete reqInit.integrity;
-          callPromise = originalFetch.call(this, proxyUrl(resUrl), reqInit);
+          if (!reqInit.body && resource.method && resource.method !== 'GET' && resource.method !== 'HEAD' && resource.body && typeof resource.clone === 'function') {
+            callPromise = resource.clone().arrayBuffer().then(function(buf) {
+              reqInit.body = buf;
+              return originalFetch.call(window, proxyUrl(resUrl), reqInit);
+            });
+          } else {
+            callPromise = originalFetch.call(this, proxyUrl(resUrl), reqInit);
+          }
         } else {
           callPromise = originalFetch.call(this, resource, init);
         }
@@ -735,6 +749,21 @@ function createInjectedScript(
       return callPromise;
     };
   }
+
+  // Hook navigator.sendBeacon so telemetry/session beacons route through proxy
+  try {
+    if (navigator && typeof navigator.sendBeacon === 'function') {
+      var origSendBeacon = navigator.sendBeacon.bind(navigator);
+      navigator.sendBeacon = function(url, data) {
+        try {
+          if (typeof url === 'string' && !url.startsWith('blob:') && !url.startsWith('data:')) {
+            return origSendBeacon(proxyUrl(url), data);
+          }
+        } catch(e) {}
+        return origSendBeacon(url, data);
+      };
+    }
+  } catch(e) {}
 
   // Hook XMLHttpRequest
   if (window.XMLHttpRequest) {
@@ -1490,9 +1519,20 @@ async function executeProxyFetch(
       req.headers['sec-fetch-mode'] === 'cors' ||
       req.headers['sec-fetch-dest'] === 'empty';
 
-    let sameOriginReferer = false;
+    let secFetchSite = 'cross-site';
     try {
-      sameOriginReferer = new URL(originatingReferer).origin === check.url.origin;
+      const refUrlObj = new URL(originatingReferer);
+      if (refUrlObj.origin === check.url.origin) {
+        secFetchSite = 'same-origin';
+      } else {
+        const refParts = refUrlObj.hostname.toLowerCase().split('.');
+        const tgtParts = check.url.hostname.toLowerCase().split('.');
+        const refRoot = refParts.slice(-2).join('.');
+        const tgtRoot = tgtParts.slice(-2).join('.');
+        if (refRoot && refRoot === tgtRoot && refUrlObj.protocol === check.url.protocol) {
+          secFetchSite = 'same-site';
+        }
+      }
     } catch {}
 
     const fetchHeaders: Record<string, string> = {
@@ -1506,7 +1546,7 @@ async function executeProxyFetch(
       'Sec-Ch-Ua-Mobile': '?0',
       'Sec-Ch-Ua-Platform': '"Windows"',
       'Referer': originatingReferer,
-      'Sec-Fetch-Site': sameOriginReferer ? 'same-origin' : 'cross-site',
+      'Sec-Fetch-Site': secFetchSite,
     };
 
     // fbsbx.com captcha iframes require a facebook.com referer or return 404 Not Found
@@ -1646,7 +1686,19 @@ async function executeProxyFetch(
     let bodyPayload: any = undefined;
     if (hasBody && req.body !== undefined) {
       if (Buffer.isBuffer(req.body)) {
-        bodyPayload = req.body.length > 0 ? req.body : undefined;
+        if (req.body.length > 0) {
+          const ct = (req.headers['content-type'] || '').toLowerCase();
+          // Strip hidden proxy control fields only when the form submitted url/mode/standalone in body without ?url= query
+          if (!req.query.url && ct.includes('application/x-www-form-urlencoded')) {
+            const params = new URLSearchParams(req.body.toString('utf8'));
+            params.delete('url');
+            params.delete('mode');
+            params.delete('standalone');
+            bodyPayload = params.toString();
+          } else {
+            bodyPayload = req.body;
+          }
+        }
       } else if (typeof req.body === 'string') {
         bodyPayload = req.body;
       } else if (req.headers['content-type']?.includes('application/x-www-form-urlencoded')) {
@@ -2358,8 +2410,32 @@ async function executeProxyFetch(
 
 // Primary Web Proxy route (supports GET and POST)
 app.all('/api/proxy', async (req, res) => {
-  let target = (req.query.url as string) || (req.body && req.body.url);
-  const mode = ((req.query.mode as string) || (req.body && req.body.mode) || 'browser').toLowerCase();
+  let bodyUrl: string | undefined;
+  let bodyMode: string | undefined;
+  if (Buffer.isBuffer(req.body) && req.body.length > 0) {
+    const ct = (req.headers['content-type'] || '').toLowerCase();
+    if (ct.includes('application/x-www-form-urlencoded')) {
+      try {
+        const params = new URLSearchParams(req.body.toString('utf8'));
+        bodyUrl = params.get('url') || undefined;
+        bodyMode = params.get('mode') || undefined;
+      } catch {}
+    } else if (ct.includes('application/json')) {
+      try {
+        const parsed = JSON.parse(req.body.toString('utf8'));
+        if (parsed && typeof parsed === 'object') {
+          if (typeof parsed.url === 'string') bodyUrl = parsed.url;
+          if (typeof parsed.mode === 'string') bodyMode = parsed.mode;
+        }
+      } catch {}
+    }
+  } else if (req.body && typeof req.body === 'object') {
+    bodyUrl = req.body.url;
+    bodyMode = req.body.mode;
+  }
+
+  let target = (req.query.url as string) || bodyUrl;
+  const mode = ((req.query.mode as string) || bodyMode || 'browser').toLowerCase();
   const isStandalone = req.query.standalone === '1';
 
   // Recovery fallback if a form or script submitted to /api/proxy without url param
@@ -2421,13 +2497,15 @@ app.all('/api/proxy', async (req, res) => {
 // YouTube Downloader API routes (info, thumbnail, 4 MiB Range streaming)
 registerYouTubeRoutes(app);
 
-// Subresource fallback middleware: if a proxied page requests an unrewritten relative resource (like /_next/..., /static/..., /api/...)
+// Subresource fallback middleware: if a proxied page requests an unrewritten relative resource (like /_next/..., /static/..., /api/v1/...)
 app.use(async (req, res, next) => {
-  // Let Vite / app root / app assets pass through directly
+  // Let Vite / app root / internal proxy & app routes pass through directly
   if (
     req.path === '/' ||
     req.path === '/index.html' ||
-    req.path.startsWith('/api/') ||
+    req.path === '/api/proxy' ||
+    req.path === '/api/inspect' ||
+    req.path.startsWith('/api/youtube/') ||
     req.path.startsWith('/@') ||
     req.path.startsWith('/src/') ||
     req.path.startsWith('/node_modules/') ||
