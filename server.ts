@@ -5,6 +5,7 @@ import { fileURLToPath } from 'url';
 import { Readable } from 'stream';
 import * as cheerio from 'cheerio';
 import { createServer as createViteServer } from 'vite';
+import { registerYouTubeRoutes } from './server/youtube.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -15,6 +16,7 @@ const PORT = 3000;
 app.use(express.json({ limit: '5mb' }));
 app.use(express.urlencoded({ extended: true, limit: '5mb' }));
 app.use(express.text({ type: 'text/plain', limit: '5mb' }));
+app.use('/api/proxy', express.raw({ type: '*/*', limit: '15mb' }));
 
 // Only purge bloated leftover non-auth cookies if the Cookie header grows large, preserving AI Studio/security cookies
 app.use((req, res, next) => {
@@ -73,6 +75,7 @@ interface CookieEntry {
   value: string;
   path: string;
   expires?: number;
+  httpOnly?: boolean;
 }
 
 class ProxyCookieJar {
@@ -91,6 +94,7 @@ class ProxyCookieJar {
     let cookieDomain = domain.toLowerCase().replace(/^\./, '');
     let path = '/';
     let expires: number | undefined;
+    let httpOnly = false;
 
     for (const p of parts.slice(1)) {
       const [k, v] = p.split('=');
@@ -109,6 +113,8 @@ class ProxyCookieJar {
         if (!isNaN(t)) {
           expires = t;
         }
+      } else if (keyLower === 'httponly') {
+        httpOnly = true;
       }
     }
 
@@ -125,7 +131,7 @@ class ProxyCookieJar {
       const oldestKey = domainMap.keys().next().value;
       if (oldestKey !== undefined) domainMap.delete(oldestKey);
     }
-    domainMap.set(name, { value, path, expires });
+    domainMap.set(name, { value, path, expires, httpOnly });
   }
 
   getCookieHeader(targetUrlStr: string): string {
@@ -162,6 +168,31 @@ class ProxyCookieJar {
     } catch {
       return '';
     }
+  }
+
+  getClientVisibleCookies(targetUrlStr: string): Record<string, string> {
+    const out: Record<string, string> = {};
+    try {
+      const targetUrl = new URL(targetUrlStr);
+      const host = targetUrl.hostname.toLowerCase();
+      const pathname = targetUrl.pathname || '/';
+      const now = Date.now();
+
+      for (const [domain, cookieMap] of this.jar.entries()) {
+        if (host === domain || host.endsWith('.' + domain)) {
+          for (const [name, entry] of cookieMap.entries()) {
+            if (entry.expires && entry.expires < now) {
+              cookieMap.delete(name);
+              continue;
+            }
+            if (!entry.httpOnly && (pathname.startsWith(entry.path) || entry.path === '/')) {
+              out[name] = entry.value;
+            }
+          }
+        }
+      }
+    } catch {}
+    return out;
   }
 }
 
@@ -270,20 +301,50 @@ async function validateTargetUrl(rawUrl: string, hostHeader?: string): Promise<{
   }
 }
 
-// Script injected into proxied HTML pages to intercept internal link clicks, forms, fetch, XHR, and video playback
-function createInjectedScript(targetBaseUrl: string, isStandalone: boolean): string {
+// Script injected into proxied HTML pages to intercept internal link clicks, forms, fetch, XHR, postMessage, and video playback
+function createInjectedScript(
+  targetBaseUrl: string,
+  isStandalone: boolean,
+  initialClientCookies: Record<string, string> = {}
+): string {
   return `
 <script>
 (function() {
   var TARGET_BASE = ${JSON.stringify(targetBaseUrl)};
   var IS_STANDALONE = ${JSON.stringify(isStandalone)};
+  var INITIAL_COOKIES = ${JSON.stringify(initialClientCookies)};
+  var TARGET_ORIGIN = '';
+  try {
+    TARGET_ORIGIN = new URL(TARGET_BASE).origin;
+  } catch(e) {}
   window.__PROXY_TARGET_BASE__ = TARGET_BASE;
+  window.__PROXY_TARGET_ORIGIN__ = TARGET_ORIGIN;
 
-  // Capture real parent before any scripts run
+  // Capture real parent before any scripts run & detect whether parent is another proxied page (nested iframe)
   var REAL_PARENT = null;
+  var IS_PROXY_PARENT = false;
   try {
     if (window.parent && window.parent !== window) {
       REAL_PARENT = window.parent;
+      try {
+        if (REAL_PARENT.__PROXY_TARGET_BASE__) {
+          IS_PROXY_PARENT = true;
+        }
+      } catch(e2) {}
+    }
+  } catch(e) {}
+
+  // Ensure Meta/Instagram /common/referer_frame.php exposes expected pathname before parent onload fires
+  try {
+    var initUrlObj = new URL(TARGET_BASE);
+    if (
+      initUrlObj.pathname === '/common/referer_frame.php' ||
+      initUrlObj.pathname === '/common/referer_frame.php/' ||
+      initUrlObj.pathname === '/intern/common/referer_frame.php'
+    ) {
+      if (window.history && window.history.replaceState) {
+        window.history.replaceState(null, '', initUrlObj.pathname + initUrlObj.search);
+      }
     }
   } catch(e) {}
 
@@ -341,6 +402,35 @@ function createInjectedScript(targetBaseUrl: string, isStandalone: boolean): str
         if (parsedVc && typeof parsedVc === 'object') virtualCookieStore = parsedVc;
       }
     } catch(e) {}
+    if (INITIAL_COOKIES && typeof INITIAL_COOKIES === 'object') {
+      for (var ck in INITIAL_COOKIES) {
+        if (Object.prototype.hasOwnProperty.call(INITIAL_COOKIES, ck)) {
+          virtualCookieStore[ck] = INITIAL_COOKIES[ck];
+        }
+      }
+      try {
+        if (window.sessionStorage) {
+          window.sessionStorage.setItem(targetOriginKey, JSON.stringify(virtualCookieStore));
+        }
+      } catch(e) {}
+    }
+
+    function mergeProxyCookiesFromHeader(headerVal) {
+      if (!headerVal) return;
+      try {
+        var incoming = JSON.parse(headerVal);
+        if (incoming && typeof incoming === 'object') {
+          for (var k in incoming) {
+            if (Object.prototype.hasOwnProperty.call(incoming, k)) {
+              virtualCookieStore[k] = incoming[k];
+            }
+          }
+          if (window.sessionStorage) {
+            window.sessionStorage.setItem(targetOriginKey, JSON.stringify(virtualCookieStore));
+          }
+        }
+      } catch(e) {}
+    }
 
     var cookieProto = (typeof Document !== 'undefined' && Document.prototype) ? Document.prototype : document;
     Object.defineProperty(cookieProto, 'cookie', {
@@ -430,6 +520,89 @@ function createInjectedScript(targetBaseUrl: string, isStandalone: boolean): str
     }
   }
 
+  // Bridge postMessage targetOrigin and event.origin between proxied parent & child iframes (e.g. Instagram <-> fbsbx <-> reCAPTCHA)
+  try {
+    var origWinPostMessage = Window.prototype.postMessage;
+    if (origWinPostMessage) {
+      Window.prototype.postMessage = function(message, optionsOrTargetOrigin, transfer) {
+        var nextArg = optionsOrTargetOrigin;
+        try {
+          if (this && this !== window && this.__PROXY_TARGET_ORIGIN__) {
+            if (typeof optionsOrTargetOrigin === 'string' && optionsOrTargetOrigin !== '*' && optionsOrTargetOrigin !== window.location.origin) {
+              nextArg = window.location.origin;
+            } else if (optionsOrTargetOrigin && typeof optionsOrTargetOrigin === 'object' && optionsOrTargetOrigin.targetOrigin && optionsOrTargetOrigin.targetOrigin !== '*') {
+              nextArg = Object.assign({}, optionsOrTargetOrigin, { targetOrigin: window.location.origin });
+            }
+          }
+        } catch(e) {}
+        if (arguments.length >= 3) {
+          return origWinPostMessage.call(this, message, nextArg, transfer);
+        }
+        return origWinPostMessage.call(this, message, nextArg);
+      };
+    }
+
+    var msgListenerMap = typeof WeakMap !== 'undefined' ? new WeakMap() : null;
+    var origAddEventListener = EventTarget.prototype.addEventListener;
+    var origRemoveEventListener = EventTarget.prototype.removeEventListener;
+
+    EventTarget.prototype.addEventListener = function(type, listener, options) {
+      if (type === 'message' && typeof listener === 'function' && (this === window || (typeof Window !== 'undefined' && this instanceof Window))) {
+        var wrapped = msgListenerMap ? msgListenerMap.get(listener) : null;
+        if (!wrapped) {
+          wrapped = function(ev) {
+            try {
+              if (ev && ev.source && ev.source !== window && ev.source.__PROXY_TARGET_ORIGIN__) {
+                var vOrigin = ev.source.__PROXY_TARGET_ORIGIN__;
+                if (vOrigin && ev.origin !== vOrigin) {
+                  try {
+                    Object.defineProperty(ev, 'origin', {
+                      get: function() { return vOrigin; },
+                      configurable: true
+                    });
+                  } catch(defErr) {
+                    try {
+                      var clonedEv = new MessageEvent('message', {
+                        data: ev.data,
+                        origin: vOrigin,
+                        lastEventId: ev.lastEventId,
+                        source: ev.source,
+                        ports: ev.ports ? Array.prototype.slice.call(ev.ports) : []
+                      });
+                      return listener.call(this, clonedEv);
+                    } catch(e2) {}
+                  }
+                }
+              }
+            } catch(e) {}
+            return listener.call(this, ev);
+          };
+          if (msgListenerMap) msgListenerMap.set(listener, wrapped);
+        }
+        return origAddEventListener.call(this, type, wrapped, options);
+      }
+      return origAddEventListener.call(this, type, listener, options);
+    };
+
+    EventTarget.prototype.removeEventListener = function(type, listener, options) {
+      if (type === 'message' && typeof listener === 'function' && msgListenerMap && msgListenerMap.has(listener)) {
+        return origRemoveEventListener.call(this, type, msgListenerMap.get(listener), options);
+      }
+      return origRemoveEventListener.call(this, type, listener, options);
+    };
+  } catch(e) {}
+
+  function encodeRecaptchaOrigin(originStr) {
+    try {
+      var u = new URL(originStr);
+      var port = u.port || (u.protocol === 'https:' ? '443' : '80');
+      var full = u.protocol + '//' + u.hostname + ':' + port;
+      return btoa(full).replace(/\+/g, '-').replace(/\//g, '_').replace(/=/g, '.');
+    } catch(e) {
+      return '';
+    }
+  }
+
   function proxyUrl(targetUrl) {
     if (!targetUrl) return targetUrl;
     var trimmed = (targetUrl + '').trim();
@@ -446,6 +619,36 @@ function createInjectedScript(targetBaseUrl: string, isStandalone: boolean): str
     }
     var resolved = resolveTarget(targetUrl);
     if (!resolved) return targetUrl;
+
+    try {
+      var resolvedObj = new URL(resolved);
+      // Fix Google reCAPTCHA anchor/bframe co= domain parameter to reflect the real target origin (e.g. fbsbx.com) instead of proxy host
+      if (
+        (resolvedObj.hostname.includes('google.') || resolvedObj.hostname.includes('recaptcha.net')) &&
+        /\/recaptcha\/(api2|enterprise)\/(anchor|bframe)/i.test(resolvedObj.pathname) &&
+        resolvedObj.searchParams.has('co') &&
+        TARGET_ORIGIN
+      ) {
+        var encodedOrigin = encodeRecaptchaOrigin(TARGET_ORIGIN);
+        if (encodedOrigin) {
+          resolvedObj.searchParams.set('co', encodedOrigin);
+          resolved = resolvedObj.href;
+        }
+      }
+      // Fix Meta/fbsbx captcha referer param if it captured proxy host origin
+      if (
+        resolvedObj.hostname.endsWith('fbsbx.com') &&
+        resolvedObj.searchParams.has('referer') &&
+        TARGET_ORIGIN
+      ) {
+        var refParam = resolvedObj.searchParams.get('referer') || '';
+        if (refParam.includes(window.location.host) || !refParam) {
+          resolvedObj.searchParams.set('referer', TARGET_ORIGIN);
+          resolved = resolvedObj.href;
+        }
+      }
+    } catch(e) {}
+
     return '/api/proxy?url=' + encodeURIComponent(resolved) + (IS_STANDALONE ? '&standalone=1' : '');
   }
 
@@ -457,7 +660,7 @@ function createInjectedScript(targetBaseUrl: string, isStandalone: boolean): str
     var resolved = resolveTarget(targetUrl);
     if (!resolved) return;
     try {
-      if (REAL_PARENT && !IS_STANDALONE) {
+      if (REAL_PARENT && !IS_PROXY_PARENT && !IS_STANDALONE) {
         REAL_PARENT.postMessage({ type: 'PROXY_NAVIGATE', url: resolved }, '*');
       } else {
         window.location.href = proxyUrl(resolved);
@@ -479,7 +682,7 @@ function createInjectedScript(targetBaseUrl: string, isStandalone: boolean): str
       var resolved = resolveTarget(url);
       if (!resolved) return window;
 
-      if (REAL_PARENT && !IS_STANDALONE) {
+      if (REAL_PARENT && !IS_PROXY_PARENT && !IS_STANDALONE) {
         REAL_PARENT.postMessage({ type: 'PROXY_NAVIGATE', url: resolved }, '*');
         return window;
       } else {
@@ -493,6 +696,7 @@ function createInjectedScript(targetBaseUrl: string, isStandalone: boolean): str
   if (window.fetch) {
     var originalFetch = window.fetch;
     window.fetch = function(resource, init) {
+      var callPromise;
       try {
         if (typeof resource === 'string') {
           var trimmed = resource.trim();
@@ -500,7 +704,7 @@ function createInjectedScript(targetBaseUrl: string, isStandalone: boolean): str
             return originalFetch.call(this, resource, init);
           }
           var proxied = proxyUrl(resource);
-          return originalFetch.call(this, proxied, init);
+          callPromise = originalFetch.call(this, proxied, init);
         } else if (resource && resource.url) {
           var resUrl = (resource.url + '').trim();
           if (resUrl.startsWith('blob:') || resUrl.startsWith('data:')) {
@@ -510,27 +714,62 @@ function createInjectedScript(targetBaseUrl: string, isStandalone: boolean): str
           if (!reqInit.method && resource.method) reqInit.method = resource.method;
           if (!reqInit.headers && resource.headers) reqInit.headers = resource.headers;
           if (reqInit.integrity) delete reqInit.integrity;
-          return originalFetch.call(this, proxyUrl(resUrl), reqInit);
+          callPromise = originalFetch.call(this, proxyUrl(resUrl), reqInit);
+        } else {
+          callPromise = originalFetch.call(this, resource, init);
         }
       } catch(e) {
         return originalFetch.call(this, resource, init);
       }
-      return originalFetch.call(this, resource, init);
+      if (callPromise && typeof callPromise.then === 'function') {
+        return callPromise.then(function(resp) {
+          try {
+            var vcHdr = resp && resp.headers ? resp.headers.get('X-Proxy-VC') : null;
+            if (vcHdr && typeof mergeProxyCookiesFromHeader === 'function') {
+              mergeProxyCookiesFromHeader(vcHdr);
+            }
+          } catch(e) {}
+          return resp;
+        });
+      }
+      return callPromise;
     };
   }
 
   // Hook XMLHttpRequest
   if (window.XMLHttpRequest) {
     var originalOpen = XMLHttpRequest.prototype.open;
+    var originalSend = XMLHttpRequest.prototype.send;
     XMLHttpRequest.prototype.open = function(method, url, async, user, password) {
       try {
         var strUrl = (url + '').trim();
         if (!strUrl.startsWith('blob:') && !strUrl.startsWith('data:')) {
           var proxied = proxyUrl(strUrl);
+          if (arguments.length <= 2) {
+            return originalOpen.call(this, method, proxied);
+          }
           return originalOpen.call(this, method, proxied, async, user, password);
         }
       } catch(e) {}
+      if (arguments.length <= 2) {
+        return originalOpen.call(this, method, url);
+      }
       return originalOpen.call(this, method, url, async, user, password);
+    };
+    XMLHttpRequest.prototype.send = function(body) {
+      try {
+        this.addEventListener('readystatechange', function() {
+          if (this.readyState >= 2) {
+            try {
+              var vcHdr = this.getResponseHeader('X-Proxy-VC');
+              if (vcHdr && typeof mergeProxyCookiesFromHeader === 'function') {
+                mergeProxyCookiesFromHeader(vcHdr);
+              }
+            } catch(e) {}
+          }
+        });
+      } catch(e) {}
+      return originalSend.call(this, body);
     };
   }
 
@@ -629,6 +868,33 @@ function createInjectedScript(targetBaseUrl: string, isStandalone: boolean): str
     hookSrcProperty(typeof HTMLMediaElement !== 'undefined' ? HTMLMediaElement.prototype : null);
     hookSrcProperty(typeof HTMLSourceElement !== 'undefined' ? HTMLSourceElement.prototype : null);
 
+    // Also hook HTMLLinkElement.prototype.href so dynamic stylesheet loaders go through proxy
+    try {
+      var linkProto = typeof HTMLLinkElement !== 'undefined' ? HTMLLinkElement.prototype : null;
+      var linkHrefDesc = linkProto ? Object.getOwnPropertyDescriptor(linkProto, 'href') : null;
+      if (linkProto && linkHrefDesc && linkHrefDesc.set && linkHrefDesc.configurable) {
+        var origLinkSet = linkHrefDesc.set;
+        var origLinkGet = linkHrefDesc.get;
+        Object.defineProperty(linkProto, 'href', {
+          get: function() {
+            return origLinkGet ? origLinkGet.call(this) : this.getAttribute('href');
+          },
+          set: function(val) {
+            var rel = (this.getAttribute('rel') || '').toLowerCase();
+            if (rel !== 'preconnect' && rel !== 'dns-prefetch' && rel !== 'canonical' && val && typeof val === 'string') {
+              var trimmed = val.trim();
+              if (trimmed && !trimmed.startsWith('blob:') && !trimmed.startsWith('data:') && !trimmed.startsWith('/api/proxy?')) {
+                val = proxyUrl(trimmed);
+              }
+            }
+            return origLinkSet.call(this, val);
+          },
+          configurable: true,
+          enumerable: true
+        });
+      }
+    } catch(e) {}
+
     var origSetAttribute = Element.prototype.setAttribute;
     Element.prototype.setAttribute = function(name, value) {
       if (name && typeof value === 'string') {
@@ -645,6 +911,16 @@ function createInjectedScript(targetBaseUrl: string, isStandalone: boolean): str
           ) {
             value = proxyUrl(trimmed);
           }
+        } else if (lower === 'href' && this.tagName === 'LINK') {
+          var linkRel = (this.getAttribute('rel') || '').toLowerCase();
+          if (linkRel !== 'preconnect' && linkRel !== 'dns-prefetch' && linkRel !== 'canonical') {
+            var hTrimmed = value.trim();
+            if (hTrimmed && !hTrimmed.startsWith('blob:') && !hTrimmed.startsWith('data:') && !hTrimmed.startsWith('/api/proxy?')) {
+              value = proxyUrl(hTrimmed);
+            }
+          }
+        } else if (lower === 'sandbox' && value.includes('allow-scripts') && value.includes('allow-same-origin') && !value.includes('allow-forms')) {
+          value = value + ' allow-forms';
         } else if (lower === 'srcset' || lower === 'data-srcset') {
           value = value.split(',').map(function(part) {
             var p = part.trim();
@@ -671,7 +947,7 @@ function createInjectedScript(targetBaseUrl: string, isStandalone: boolean): str
         var resolved = resolveTarget(url);
         if (resolved) {
           nextArgUrl = proxyUrl(resolved);
-          if (REAL_PARENT && !IS_STANDALONE) {
+          if (REAL_PARENT && !IS_PROXY_PARENT && !IS_STANDALONE) {
             REAL_PARENT.postMessage({ type: 'PROXY_URL_SYNC', url: resolved }, '*');
           }
         }
@@ -685,7 +961,7 @@ function createInjectedScript(targetBaseUrl: string, isStandalone: boolean): str
         var resolved = resolveTarget(url);
         if (resolved) {
           nextArgUrl = proxyUrl(resolved);
-          if (REAL_PARENT && !IS_STANDALONE) {
+          if (REAL_PARENT && !IS_PROXY_PARENT && !IS_STANDALONE) {
             REAL_PARENT.postMessage({ type: 'PROXY_URL_SYNC', url: resolved }, '*');
           }
         }
@@ -932,10 +1208,10 @@ function createInjectedScript(targetBaseUrl: string, isStandalone: boolean): str
   window.addEventListener('load', fixMangaReaderSpinners);
   setInterval(fixMangaReaderSpinners, 600);
 
-  // Inform parent frame about title and status
+  // Inform parent frame about title and status (only top proxy frame -> host app)
   function notifyReady() {
     try {
-      if (REAL_PARENT) {
+      if (REAL_PARENT && !IS_PROXY_PARENT) {
         REAL_PARENT.postMessage({
           type: 'PROXY_PAGE_READY',
           title: document.title || 'Halaman Web',
@@ -1233,29 +1509,118 @@ async function executeProxyFetch(
       'Sec-Fetch-Site': sameOriginReferer ? 'same-origin' : 'cross-site',
     };
 
+    // fbsbx.com captcha iframes require a facebook.com referer or return 404 Not Found
+    if (
+      (check.url.hostname === 'fbsbx.com' || check.url.hostname.endsWith('.fbsbx.com')) &&
+      !originatingReferer.includes('facebook.com') &&
+      !originatingReferer.includes('fbsbx.com')
+    ) {
+      fetchHeaders['Referer'] = 'https://www.facebook.com/common/referer_frame.php?cb=1';
+      fetchHeaders['Sec-Fetch-Site'] = 'cross-site';
+    }
+
+    // Rewrite Google reCAPTCHA anchor/bframe co= param on server if it still contains proxy host origin
+    if (
+      (check.url.hostname.includes('google.') || check.url.hostname.includes('recaptcha.net')) &&
+      /\/recaptcha\/(api2|enterprise)\/(anchor|bframe)/i.test(check.url.pathname) &&
+      check.url.searchParams.has('co')
+    ) {
+      try {
+        const refOrigin = new URL(originatingReferer);
+        const proxyHostOnly = (req.headers.host || '').split(':')[0].toLowerCase();
+        if (refOrigin.hostname && refOrigin.hostname.toLowerCase() !== proxyHostOnly) {
+          const port = refOrigin.port || (refOrigin.protocol === 'https:' ? '443' : '80');
+          const encodedCo = Buffer.from(`${refOrigin.protocol}//${refOrigin.hostname}:${port}`)
+            .toString('base64')
+            .replace(/\+/g, '-')
+            .replace(/\//g, '_')
+            .replace(/=/g, '.');
+          check.url.searchParams.set('co', encodedCo);
+        }
+      } catch {}
+    }
+
+    // Fast-path lightweight empty HTML for Meta/Instagram /common/referer_frame.php so ControlledReferer resolves immediately
+    if (
+      (check.url.hostname.endsWith('instagram.com') || check.url.hostname.endsWith('facebook.com')) &&
+      (check.url.pathname === '/common/referer_frame.php' ||
+        check.url.pathname === '/common/referer_frame.php/' ||
+        check.url.pathname === '/intern/common/referer_frame.php')
+    ) {
+      clearTimeout(timeoutId);
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      const refScript = createInjectedScript(
+        check.url.toString(),
+        isStandalone,
+        globalCookieJar.getClientVisibleCookies(check.url.toString())
+      );
+      return res.status(200).send(`<!DOCTYPE html><html><head><meta charset="utf-8">${refScript}</head><body></body></html>`);
+    }
+
     const fetchDest = req.headers['sec-fetch-dest'] as string | undefined;
     if (!isAjaxReq && (!fetchDest || fetchDest === 'document' || fetchDest === 'iframe')) {
       fetchHeaders['Upgrade-Insecure-Requests'] = '1';
     }
 
     if (req.method !== 'GET' && req.method !== 'HEAD') {
-      fetchHeaders['Origin'] = check.url.origin;
+      if (req.headers['sec-fetch-mode'] === 'cors' && originatingReferer) {
+        try {
+          fetchHeaders['Origin'] = new URL(originatingReferer).origin;
+        } catch {
+          fetchHeaders['Origin'] = check.url.origin;
+        }
+      } else {
+        fetchHeaders['Origin'] = check.url.origin;
+      }
     }
 
-    // Forward AJAX / verification / auth headers
-    const passthroughHeaders = [
-      'x-requested-with',
-      'x-csrf-token',
-      'x-xsrf-token',
-      'authorization',
-      'range',
-      'content-type',
-      'sec-fetch-dest',
-      'sec-fetch-mode',
-    ];
-    for (const hName of passthroughHeaders) {
-      const hVal = req.headers[hName];
-      if (typeof hVal === 'string' && hVal.length > 0) {
+    // Forward safe application/API headers (including Instagram x-csrftoken, x-ig-*, x-fb-*, x-asbd-id, Range, Content-Type, etc.)
+    const blockedForwardHeaders = new Set([
+      'host',
+      'connection',
+      'keep-alive',
+      'content-length',
+      'accept-encoding',
+      'cookie',
+      'referer',
+      'origin',
+      'user-agent',
+      'accept',
+      'accept-language',
+      'sec-ch-ua',
+      'sec-ch-ua-mobile',
+      'sec-ch-ua-platform',
+      'sec-fetch-site',
+      'upgrade-insecure-requests',
+      'forwarded',
+      'via',
+      'true-client-ip',
+      'x-real-ip',
+    ]);
+    for (const [hNameRaw, hVal] of Object.entries(req.headers)) {
+      const hName = hNameRaw.toLowerCase();
+      if (typeof hVal !== 'string' || hVal.length === 0) continue;
+      if (blockedForwardHeaders.has(hName)) continue;
+      if (
+        hName.startsWith('x-forwarded-') ||
+        hName.startsWith('x-cloud-') ||
+        hName.startsWith('x-appengine-') ||
+        hName.startsWith('x-envoy-') ||
+        hName.startsWith('x-proxy-') ||
+        hName.startsWith('x-amzn-') ||
+        hName.startsWith('cf-') ||
+        hName.startsWith('sec-fetch-user')
+      ) {
+        continue;
+      }
+      if (
+        hName.startsWith('x-') ||
+        hName === 'authorization' ||
+        hName === 'range' ||
+        hName === 'content-type' ||
+        hName === 'sec-fetch-dest' ||
+        hName === 'sec-fetch-mode'
+      ) {
         const canonical = hName
           .split('-')
           .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
@@ -1277,26 +1642,24 @@ async function executeProxyFetch(
       }
     }
 
-    // Use ONLY isolated upstream cookies from server CookieJar (never forward proxy-domain cookies upstream)
-    const storedCookies = globalCookieJar.getCookieHeader(check.url.toString());
-    if (storedCookies) {
-      fetchHeaders['Cookie'] = storedCookies;
-    }
-
     const hasBody = req.method !== 'GET' && req.method !== 'HEAD';
     let bodyPayload: any = undefined;
-    if (hasBody && req.body) {
-      if (typeof req.body === 'string') {
+    if (hasBody && req.body !== undefined) {
+      if (Buffer.isBuffer(req.body)) {
+        bodyPayload = req.body.length > 0 ? req.body : undefined;
+      } else if (typeof req.body === 'string') {
         bodyPayload = req.body;
       } else if (req.headers['content-type']?.includes('application/x-www-form-urlencoded')) {
         const cleanBody = { ...req.body };
-        delete cleanBody.url;
-        delete cleanBody.mode;
-        delete cleanBody.standalone;
+        if (!req.query.url || cleanBody.url === targetUrl) {
+          delete cleanBody.url;
+          delete cleanBody.mode;
+          delete cleanBody.standalone;
+        }
         bodyPayload = new URLSearchParams(cleanBody).toString();
       } else {
         const cleanBody = typeof req.body === 'object' && req.body !== null ? { ...req.body } : req.body;
-        if (typeof cleanBody === 'object' && cleanBody !== null) {
+        if (typeof cleanBody === 'object' && cleanBody !== null && (!req.query.url || cleanBody.url === targetUrl)) {
           delete cleanBody.url;
           delete cleanBody.mode;
           delete cleanBody.standalone;
@@ -1305,13 +1668,59 @@ async function executeProxyFetch(
       }
     }
 
-    let response = await fetch(check.url.toString(), {
-      method: req.method,
-      headers: fetchHeaders,
-      body: bodyPayload,
-      signal: controller.signal,
-      redirect: 'follow',
-    });
+    // Follow redirects manually so intermediate Set-Cookie headers are saved and SSRF checks apply on every hop
+    let currentFetchUrl = check.url;
+    let currentMethod = req.method;
+    let currentBody = bodyPayload;
+    let response: Response | null = null;
+    for (let hop = 0; hop < 8; hop++) {
+      const hopHeaders = { ...fetchHeaders };
+      const hopCookies = globalCookieJar.getCookieHeader(currentFetchUrl.toString());
+      if (hopCookies) {
+        hopHeaders['Cookie'] = hopCookies;
+      } else {
+        delete hopHeaders['Cookie'];
+      }
+      const hopRes = await fetch(currentFetchUrl.toString(), {
+        method: currentMethod,
+        headers: hopHeaders,
+        body: currentMethod !== 'GET' && currentMethod !== 'HEAD' ? currentBody : undefined,
+        signal: controller.signal,
+        redirect: 'manual',
+      });
+      const hopSetCookies = hopRes.headers.getSetCookie ? hopRes.headers.getSetCookie() : [];
+      for (const rawCookie of hopSetCookies) {
+        globalCookieJar.setCookie(currentFetchUrl.hostname, rawCookie);
+      }
+      if ([301, 302, 303, 307, 308].includes(hopRes.status)) {
+        const locationHdr = hopRes.headers.get('location');
+        if (locationHdr) {
+          try {
+            await hopRes.body?.cancel();
+          } catch {}
+          const nextAbs = new URL(locationHdr, currentFetchUrl.toString()).href;
+          const nextCheck = await validateTargetUrl(nextAbs, req.headers.host);
+          if (!nextCheck.valid || !nextCheck.url) {
+            clearTimeout(timeoutId);
+            return res.status(403).send(nextCheck.error || 'Redirect diblokir');
+          }
+          if (hopRes.status === 303 || ((hopRes.status === 301 || hopRes.status === 302) && currentMethod === 'POST')) {
+            currentMethod = 'GET';
+            currentBody = undefined;
+            delete fetchHeaders['Content-Type'];
+            delete fetchHeaders['Origin'];
+          }
+          currentFetchUrl = nextCheck.url;
+          continue;
+        }
+      }
+      response = hopRes;
+      break;
+    }
+
+    if (!response) {
+      throw new Error('Terlalu banyak redirect');
+    }
 
     // If a video/audio response arrived without Range and exceeds 8 MiB, re-request first 4 MiB chunk as 206 Partial Content
     const initialContentType = (response.headers.get('content-type') || '').toLowerCase();
@@ -1329,12 +1738,15 @@ async function executeProxyFetch(
       const chunkController = new AbortController();
       const chunkTimeout = setTimeout(() => chunkController.abort(), 30000);
       try {
-        response = await fetch(response.url || check.url.toString(), {
+        const rangeHeaders: Record<string, string> = {
+          ...fetchHeaders,
+          Range: `bytes=0-${MAX_MEDIA_CHUNK_BYTES - 1}`,
+        };
+        const rangeCookies = globalCookieJar.getCookieHeader(currentFetchUrl.toString());
+        if (rangeCookies) rangeHeaders['Cookie'] = rangeCookies;
+        response = await fetch(currentFetchUrl.toString(), {
           method: 'GET',
-          headers: {
-            ...fetchHeaders,
-            Range: `bytes=0-${MAX_MEDIA_CHUNK_BYTES - 1}`,
-          },
+          headers: rangeHeaders,
           signal: chunkController.signal,
           redirect: 'follow',
         });
@@ -1345,7 +1757,7 @@ async function executeProxyFetch(
 
     clearTimeout(timeoutId);
 
-    const finalUrl = response.url;
+    const finalUrl = response.url || currentFetchUrl.toString();
     const contentType = response.headers.get('content-type') || '';
 
     // Strip restrictive frame and embedding headers
@@ -1354,17 +1766,16 @@ async function executeProxyFetch(
     res.removeHeader('Content-Security-Policy-Report-Only');
     res.removeHeader('Cross-Origin-Embedder-Policy');
     res.removeHeader('Cross-Origin-Opener-Policy');
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS, HEAD');
     res.setHeader('Access-Control-Allow-Headers', '*');
+    res.setHeader('Access-Control-Expose-Headers', 'X-Proxy-Target, X-Proxy-VC');
     res.setHeader('X-Proxy-Target', finalUrl);
 
-    // Store upstream Set-Cookie headers strictly in server-side CookieJar (never write them onto the proxy domain)
-    const setCookies = response.headers.getSetCookie ? response.headers.getSetCookie() : [];
-    if (setCookies && setCookies.length > 0) {
-      for (const rawCookie of setCookies) {
-        globalCookieJar.setCookie(check.url.hostname, rawCookie);
-      }
+    const clientVisibleCookies = globalCookieJar.getClientVisibleCookies(finalUrl);
+    if (Object.keys(clientVisibleCookies).length > 0) {
+      res.setHeader('X-Proxy-VC', JSON.stringify(clientVisibleCookies));
     }
 
     // Forward media streaming & validator headers
@@ -1717,8 +2128,8 @@ async function executeProxyFetch(
         $(el).removeAttr('target');
       });
 
-      // 3. Inject virtual client script in head
-      const scriptTag = createInjectedScript(finalUrl, isStandalone);
+      // 3. Inject virtual client script in head with client-visible cookies (e.g. csrftoken)
+      const scriptTag = createInjectedScript(finalUrl, isStandalone, clientVisibleCookies);
       const readerStyle = `
         <style id="__proxy_reader_fix">
           img[data-nimg].hidden,
@@ -2006,6 +2417,9 @@ app.all('/api/proxy', async (req, res) => {
 
   await executeProxyFetch(target, req, res, mode, isStandalone);
 });
+
+// YouTube Downloader API routes (info, thumbnail, 4 MiB Range streaming)
+registerYouTubeRoutes(app);
 
 // Subresource fallback middleware: if a proxied page requests an unrewritten relative resource (like /_next/..., /static/..., /api/...)
 app.use(async (req, res, next) => {

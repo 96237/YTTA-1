@@ -1,4 +1,4 @@
-export type ProxyMode = 'browser' | 'reader' | 'inspect' | 'recordings';
+export type ProxyMode = 'browser' | 'reader' | 'inspect' | 'recordings' | 'youtube';
 
 export interface ProxyInspectionData {
   success: boolean;
@@ -55,3 +55,46 @@ export interface ScreenRecorderError {
   message: string;
 }
 
+export interface YouTubeFormatOption {
+  token: string;
+  itag: number;
+  kind: 'video' | 'audio';
+  qualityLabel: string;
+  ext: 'mp4' | 'webm' | 'm4a';
+  mimeType: string;
+  sizeBytes?: number;
+  hasAudio: boolean;
+  needsMux: boolean;
+  fps?: number;
+  bitrate?: number;
+}
+
+export interface YouTubeVideoInfo {
+  success: boolean;
+  videoId: string;
+  sourceUrl: string;
+  title: string;
+  author: string;
+  durationSec: number;
+  thumbnailUrl: string;
+  formats: YouTubeFormatOption[];
+  requiresVerification?: boolean;
+  message?: string;
+}
+
+export interface YouTubeDownloadItem {
+  id: string;
+  videoId: string;
+  title: string;
+  author: string;
+  sourceUrl: string;
+  createdAt: number;
+  durationSec: number;
+  sizeBytes: number;
+  mimeType: string;
+  ext: 'mp4' | 'webm' | 'm4a';
+  qualityLabel: string;
+  isAudioOnly: boolean;
+  blob: Blob;
+  thumbnailDataUrl?: string;
+}

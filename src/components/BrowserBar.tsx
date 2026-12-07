@@ -19,7 +19,8 @@ import {
   Film,
   Mic,
   MicOff,
-  ChevronUp
+  ChevronUp,
+  Download
 } from 'lucide-react';
 import { ProxyMode } from '../types';
 import { formatDuration } from '../utils/recordingStorage';
@@ -46,6 +47,7 @@ interface BrowserBarProps {
   onStartRecording: () => void;
   onStopRecording: () => void;
   recordingsCount: number;
+  youtubeCount: number;
   onHideTopBar?: () => void;
 }
 
@@ -71,6 +73,7 @@ export const BrowserBar: React.FC<BrowserBarProps> = ({
   onStartRecording,
   onStopRecording,
   recordingsCount,
+  youtubeCount,
   onHideTopBar,
 }) => {
   const [copiedLink, setCopiedLink] = useState(false);
@@ -257,6 +260,25 @@ export const BrowserBar: React.FC<BrowserBarProps> = ({
             {recordingsCount > 0 && (
               <span className="font-mono tabular-nums text-emerald-400">
                 ({recordingsCount})
+              </span>
+            )}
+          </button>
+          <button
+            id="mode-youtube-btn"
+            type="button"
+            onClick={() => setActiveMode('youtube')}
+            className={`px-2.5 py-1 text-xs rounded-md font-medium flex items-center gap-1.5 transition-all whitespace-nowrap shrink-0 cursor-pointer ${
+              activeMode === 'youtube'
+                ? 'bg-slate-800 text-white shadow-xs'
+                : 'text-slate-400 hover:text-slate-200'
+            }`}
+            title="YouTube Downloader"
+          >
+            <Download className="w-3 h-3 text-rose-400" />
+            <span>YouTube</span>
+            {youtubeCount > 0 && (
+              <span className="font-mono tabular-nums text-emerald-400">
+                ({youtubeCount})
               </span>
             )}
           </button>

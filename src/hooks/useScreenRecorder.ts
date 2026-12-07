@@ -71,6 +71,7 @@ export function useScreenRecorder({
     hasScreenAudio: boolean;
     hasMicAudio: boolean;
     sourceUrl: string;
+    customTitle?: string;
   }>({
     hasScreenAudio: false,
     hasMicAudio: false,
@@ -190,7 +191,10 @@ export function useScreenRecorder({
   }, [startTimer]);
 
   const startRecording = useCallback(
-    async (overrideMic?: boolean) => {
+    async (
+      overrideMic?: boolean,
+      customMeta?: { title?: string; sourceUrl?: string }
+    ) => {
       setError(null);
 
       if (
@@ -402,7 +406,8 @@ export function useScreenRecorder({
       captureMetaRef.current = {
         hasScreenAudio: screenHasAudio,
         hasMicAudio: micHasAudio,
-        sourceUrl: sourceInfo.url,
+        sourceUrl: customMeta?.sourceUrl || sourceInfo.url,
+        customTitle: customMeta?.title,
       };
 
       chunksRef.current = [];
@@ -443,7 +448,7 @@ export function useScreenRecorder({
 
           const item: ScreenRecordingItem = {
             id: `rec_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-            title: buildDefaultTitle(meta.sourceUrl),
+            title: meta.customTitle || buildDefaultTitle(meta.sourceUrl),
             sourceUrl: meta.sourceUrl,
             createdAt: Date.now(),
             durationSec: finalDuration,

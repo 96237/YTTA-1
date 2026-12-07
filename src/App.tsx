@@ -14,7 +14,9 @@ import { ProxyInfoModal } from './components/ProxyInfoModal';
 import { StandaloneShareModal } from './components/StandaloneShareModal';
 import { RecordingBar } from './components/RecordingBar';
 import { RecordingsPanel } from './components/RecordingsPanel';
+import { YouTubeDownloaderPanel } from './components/YouTubeDownloaderPanel';
 import { useScreenRecorder } from './hooks/useScreenRecorder';
+import { useYouTubeDownloader } from './hooks/useYouTubeDownloader';
 import {
   getAllRecordings,
   saveRecording,
@@ -22,10 +24,17 @@ import {
   deleteRecording,
 } from './utils/recordingStorage';
 import {
+  getAllYouTubeDownloads,
+  saveYouTubeDownload,
+  updateYouTubeDownloadTitle,
+  deleteYouTubeDownload,
+} from './utils/youtubeStorage';
+import {
   ProxyMode,
   ProxyInspectionData,
   HistoryItem,
   ScreenRecordingItem,
+  YouTubeDownloadItem,
 } from './types';
 
 const INITIAL_FAVORITES: HistoryItem[] = [
@@ -102,6 +111,11 @@ export default function App() {
   const [isLoadingRecordings, setIsLoadingRecordings] = useState<boolean>(true);
   const [selectedRecordingId, setSelectedRecordingId] = useState<string | null>(null);
 
+  // YouTube downloads state (persisted in IndexedDB)
+  const [youtubeDownloads, setYoutubeDownloads] = useState<YouTubeDownloadItem[]>([]);
+  const [isLoadingYouTube, setIsLoadingYouTube] = useState<boolean>(true);
+  const [selectedYouTubeId, setSelectedYouTubeId] = useState<string | null>(null);
+
   // Frame ref
   const iframeRef = useRef<HTMLIFrameElement>(null);
 
@@ -125,6 +139,26 @@ export default function App() {
     };
   }, []);
 
+  // Hydrate saved YouTube downloads from IndexedDB
+  useEffect(() => {
+    let mounted = true;
+    getAllYouTubeDownloads()
+      .then((items) => {
+        if (!mounted) return;
+        setYoutubeDownloads(items);
+        if (items.length > 0) {
+          setSelectedYouTubeId(items[0].id);
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (mounted) setIsLoadingYouTube(false);
+      });
+    return () => {
+      mounted = false;
+    };
+  }, []);
+
   const handleRecordingComplete = useCallback(async (item: ScreenRecordingItem) => {
     await saveRecording(item);
     setRecordings((prev) => [item, ...prev]);
@@ -140,6 +174,16 @@ export default function App() {
     }),
   });
 
+  const handleYouTubeDownloadComplete = useCallback(async (item: YouTubeDownloadItem) => {
+    await saveYouTubeDownload(item);
+    setYoutubeDownloads((prev) => [item, ...prev]);
+    setSelectedYouTubeId(item.id);
+  }, []);
+
+  const youtubeDownloader = useYouTubeDownloader({
+    onDownloadComplete: handleYouTubeDownloadComplete,
+  });
+
   const handleRenameRecording = useCallback(async (id: string, newTitle: string) => {
     await updateRecordingTitle(id, newTitle);
     setRecordings((prev) =>
@@ -152,6 +196,24 @@ export default function App() {
     setRecordings((prev) => {
       const next = prev.filter((r) => r.id !== id);
       setSelectedRecordingId((curr) =>
+        curr === id ? (next[0]?.id ?? null) : curr
+      );
+      return next;
+    });
+  }, []);
+
+  const handleRenameYouTubeDownload = useCallback(async (id: string, newTitle: string) => {
+    await updateYouTubeDownloadTitle(id, newTitle);
+    setYoutubeDownloads((prev) =>
+      prev.map((item) => (item.id === id ? { ...item, title: newTitle } : item))
+    );
+  }, []);
+
+  const handleDeleteYouTubeDownload = useCallback(async (id: string) => {
+    await deleteYouTubeDownload(id);
+    setYoutubeDownloads((prev) => {
+      const next = prev.filter((item) => item.id !== id);
+      setSelectedYouTubeId((curr) =>
         curr === id ? (next[0]?.id ?? null) : curr
       );
       return next;
@@ -456,6 +518,7 @@ export default function App() {
           onStartRecording={() => recorder.startRecording()}
           onStopRecording={recorder.stopRecording}
           recordingsCount={recordings.length}
+          youtubeCount={youtubeDownloads.length}
           onHideTopBar={() => setIsTopBarHidden(true)}
         />
       )}
@@ -482,7 +545,7 @@ export default function App() {
       {!isTopBarHidden && (
         <BookmarksBar
           onSelectUrl={(url) => {
-            if (activeMode === 'recordings' || activeMode === 'inspect') {
+            if (activeMode === 'recordings' || activeMode === 'inspect' || activeMode === 'youtube') {
               setActiveMode('browser');
             }
             navigateTo(url, true);
@@ -540,6 +603,41 @@ export default function App() {
               setActiveMode('browser');
               navigateTo(url, true);
             }}
+          />
+        ) : activeMode === 'youtube' ? (
+          <YouTubeDownloaderPanel
+            downloads={youtubeDownloads}
+            isLoadingLibrary={isLoadingYouTube}
+            selectedId={selectedYouTubeId}
+            onSelect={setSelectedYouTubeId}
+            onRename={handleRenameYouTubeDownload}
+            onDelete={handleDeleteYouTubeDownload}
+            onBackToBrowser={() => setActiveMode('browser')}
+            onOpenInProxy={(url) => {
+              setActiveMode('browser');
+              navigateTo(url, true);
+            }}
+            onCaptureVideo={(info) =>
+              recorder.startRecording(undefined, {
+                title: info.title ? `${info.title} (${info.author})` : undefined,
+                sourceUrl: info.sourceUrl,
+              })
+            }
+            onStopRecording={recorder.stopRecording}
+            isRecording={recorder.isRecording}
+            currentBrowserUrl={currentUrl}
+            phase={youtubeDownloader.phase}
+            isBusy={youtubeDownloader.isBusy}
+            videoInfo={youtubeDownloader.videoInfo}
+            errorMsg={youtubeDownloader.errorMsg}
+            downloadedBytes={youtubeDownloader.downloadedBytes}
+            totalBytes={youtubeDownloader.totalBytes}
+            progressPercent={youtubeDownloader.progressPercent}
+            activeFormatLabel={youtubeDownloader.activeFormatLabel}
+            onAnalyzeUrl={youtubeDownloader.analyzeUrl}
+            onStartDownload={youtubeDownloader.startDownload}
+            onCancelTask={youtubeDownloader.cancelActiveTask}
+            onClearError={youtubeDownloader.clearError}
           />
         ) : (
           <div className="relative flex-1 w-full h-full flex flex-col">
